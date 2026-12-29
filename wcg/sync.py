@@ -94,7 +94,12 @@ def upload(repo, rid, name, data):
             r = urllib.request.Request(url, data=data, method='POST', headers={
                 'Authorization': 'token ' + PAT, 'User-Agent': 'tbxsync',
                 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/zip'})
-            return urllib.request.urlopen(r, timeout=900).status
+            resp = urllib.request.urlopen(r, timeout=900)
+            try:
+                j = json.loads(resp.read().decode())
+                return j.get('id') and 201 or resp.status, j.get('id')
+            except Exception:
+                return resp.status, None
         except urllib.error.HTTPError as e:
             if e.code == 422:
                 txt = e.read().decode(errors='ignore')
@@ -116,6 +121,7 @@ def dl_asset(aid):
 
 def main():
     manifest = ghget('tbx/materials_manifest.json') or {'t': [], 'b': []}
+    libidx = ghget('tbx/materials_index.json') or {'t': {}, 'b': {}}
     state = ghget('tbx/sync_state.json') or {'t_store': 111, 't_count': 0, 'b_store': 11, 'b_count': 0}
     mt, mb = set(manifest.get('t', [])), set(manifest.get('b', []))
     print('manifest: t=%d b=%d | state=%s' % (len(mt), len(mb), state), flush=True)
@@ -182,10 +188,12 @@ def main():
             if need_new:
                 repo, rid = ensure_store(kind, state['t_store'] if kind == 't' else state['b_store'])
             zname = ('t_' if kind == 't' else 'b_') + i + '.zip'
-            code = upload(repo, rid, zname, data)
+            code, _aid = upload(repo, rid, zname, data)
             if code in (200, 201):
                 if kind == 't': state['t_count'] += 1; mt.add(i)
                 else: state['b_count'] += 1; mb.add(i)
+                try: libidx.setdefault(kind, {})[i] = [repo, _aid, len(data), name]
+                except Exception: pass
                 done_n += 1
                 print('[%d] %s ok %.1fMB -> %s' % (done_n, i, len(data) / 1e6, repo), flush=True)
             else:
@@ -200,6 +208,13 @@ def main():
     manifest = {'t': sorted(mt), 'b': sorted(mb)}
     ghput('tbx/materials_manifest.json', manifest, 'sync manifest final')
     ghput('tbx/sync_state.json', state, 'sync state final')
+    if done_n:
+        try:
+            libidx['v'] = 4
+            libidx['time'] = int(time.time())
+            ghput('tbx/materials_index.json', libidx, 'sync idx +%d' % done_n)
+        except Exception as e:
+            print('idx push fail:', str(e)[:100], flush=True)
     print('SYNC DONE: +%d | manifest t=%d b=%d' % (done_n, len(mt), len(mb)), flush=True)
     if len(todo) > LIMIT:
         print('还有 %d 个待处理（下轮继续）' % (len(todo) - LIMIT), flush=True)
