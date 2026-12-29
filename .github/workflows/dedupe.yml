@@ -1,0 +1,21 @@
+name: tbx-dedupe
+on:
+  workflow_dispatch:
+    inputs:
+      dry:
+        description: '1=只统计不删除'
+        required: false
+        default: '0'
+permissions:
+  contents: read
+jobs:
+  dedupe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: dedupe
+        env:
+          TBX_PAT: ${{ secrets.TBX_PAT }}
+          DRY: ${{ github.event.inputs.dry || '0' }}
+        run: python3 wcg/dedupe.py
