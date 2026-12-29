@@ -66,3 +66,6 @@ def main():
                 if len(aa) < 100: break
                 page += 1
     print('DEDUPE DONE: 删除=%d 保留=%d 失败=%d %s' % (deleted, kept, failed, '(DRY RUN)' if DRY else ''), flush=True)
+
+if __name__ == '__main__':
+    main()
