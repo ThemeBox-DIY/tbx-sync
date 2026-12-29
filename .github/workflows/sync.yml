@@ -1,0 +1,27 @@
+name: tbx-sync
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: '单轮处理上限'
+        required: false
+        default: '300'
+permissions:
+  contents: read
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: pip install --quiet cryptography
+      - name: sync
+        env:
+          TBX_PAT: ${{ secrets.TBX_PAT }}
+          SB2_URL: ${{ secrets.SB2_URL }}
+          SB2_KEY: ${{ secrets.SB2_KEY }}
+          LIMIT: ${{ github.event.inputs.limit || '300' }}
+        run: python3 wcg/sync.py
