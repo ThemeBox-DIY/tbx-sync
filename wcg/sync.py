@@ -1,0 +1,208 @@
+# -*- coding: utf-8 -*-
+# wcg/sync.py — ThemeBox 素材库"增量同步"（新增主题/气泡 → 解密入库）
+# 依赖: TBX_PAT(GitHub), SB2_URL/SB2_KEY(uqeir 只读), 清单/状态存于 wcg-ci
+import os, sys, json, time, io, base64, zipfile, tempfile, urllib.request, urllib.error
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tbxlib
+
+PAT = os.environ['TBX_PAT']
+SB2U = os.environ['SB2_URL'].rstrip('/')
+SB2K = os.environ['SB2_KEY']
+LIMIT = int(os.environ.get('LIMIT', '300'))
+API = 'https://api.github.com'
+OWNER = 'ThemeBox-DIY'
+CI = 'ThemeBox-DIY/wcg-ci'
+
+def req(url, token=None, method='GET', data=None, ctype=None, accept='application/vnd.github+json', timeout=300, tries=4):
+    h = {'User-Agent': 'tbxsync', 'Accept': accept}
+    if token: h['Authorization'] = 'token ' + token
+    if ctype: h['Content-Type'] = ctype
+    r = urllib.request.Request(url, data=data, method=method, headers=h)
+    last = None
+    for i in range(tries):
+        try:
+            return urllib.request.urlopen(r, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code == 404: return None
+            if e.code in (403, 429):
+                ra = e.headers.get('Retry-After')
+                try: wait = int(ra)
+                except Exception: wait = 40 + i * 30
+                print('throttle %s wait %ds' % (e.code, wait), flush=True)
+                time.sleep(min(wait, 300)); continue
+            time.sleep(8 + i * 8)
+        except Exception:
+            time.sleep(8 + i * 8)
+    if last: raise last
+    raise RuntimeError('req failed: ' + url)
+
+def jreq(url, token=None, **kw):
+    r = req(url, token, **kw)
+    return None if r is None else json.loads(r.read().decode())
+
+def jreq2(path):
+    url = SB2U + '/rest/v1/' + path
+    r = urllib.request.Request(url, headers={'apikey': SB2K, 'Authorization': 'Bearer ' + SB2K, 'User-Agent': 'tbxsync'})
+    for i in range(5):
+        try:
+            return json.loads(urllib.request.urlopen(r, timeout=90).read().decode())
+        except Exception:
+            time.sleep(4 + i * 4)
+    return []
+
+def ghget(path):
+    r = req('%s/repos/%s/contents/%s' % (API, CI, path), PAT, accept='application/vnd.github.raw')
+    return json.loads(r.read().decode()) if r else None
+
+def ghput(path, obj, msg):
+    url = '%s/repos/%s/contents/%s' % (API, CI, path)
+    data = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode()
+    for attempt in range(4):
+        sha = None
+        cur = jreq(url, PAT)
+        if cur and cur.get('sha'): sha = cur['sha']
+        body = {'message': msg, 'content': base64.b64encode(data).decode()}
+        if sha: body['sha'] = sha
+        try:
+            req(url, PAT, method='PUT', data=json.dumps(body).encode(), ctype='application/json')
+            return
+        except Exception as e:
+            if '409' in str(e) or 'Conflict' in str(e):
+                time.sleep(2 + attempt * 2); continue
+            if attempt == 3: raise
+            time.sleep(3)
+
+def ensure_store(kind, store):
+    repo = 'tbx-%s-materials-%d' % (kind, store)
+    r = req('%s/repos/%s/%s' % (API, OWNER, repo), PAT)
+    if r is None:
+        req('%s/user/repos' % API, PAT, method='POST', ctype='application/json',
+            data=json.dumps({'name': repo, 'private': True, 'auto_init': True,
+                             'description': 'ThemeBox %s解密素材库 #%d（增量同步）' % ('主题' if kind == 't' else '气泡', store)}).encode())
+        time.sleep(2)
+    rel = jreq('%s/repos/%s/%s/releases/tags/materials' % (API, OWNER, repo), PAT)
+    if rel and rel.get('id'): return repo, rel['id']
+    rr = req('%s/repos/%s/%s/releases' % (API, OWNER, repo), PAT, method='POST', ctype='application/json',
+             data=json.dumps({'tag_name': 'materials', 'name': 'materials', 'body': 'ThemeBox 解密素材（自动同步）'}).encode())
+    return repo, (json.loads(rr.read().decode())['id'] if rr else None)
+
+def upload(repo, rid, name, data):
+    url = 'https://uploads.github.com/repos/%s/%s/releases/%d/assets?name=%s' % (OWNER, repo, rid, urllib.parse.quote(name))
+    for i in range(5):
+        try:
+            r = urllib.request.Request(url, data=data, method='POST', headers={
+                'Authorization': 'token ' + PAT, 'User-Agent': 'tbxsync',
+                'Accept': 'application/vnd.github+json', 'Content-Type': 'application/zip'})
+            return urllib.request.urlopen(r, timeout=900).status
+        except urllib.error.HTTPError as e:
+            if e.code == 422:
+                txt = e.read().decode(errors='ignore')
+                if 'already_exists' in txt: return 201
+                return 0
+            if e.code in (403, 429):
+                time.sleep(45 + i * 45); continue
+            if e.code >= 500:
+                time.sleep(15 + i * 15); continue
+            return 0
+        except Exception:
+            time.sleep(12 + i * 12)
+    return 0
+
+def dl_asset(aid):
+    r = req('%s/repos/%s/themebox-packs/releases/assets/%d' % (API, OWNER, int(aid)), PAT, accept='application/octet-stream', timeout=900)
+    if r is None: raise RuntimeError('asset 404')
+    return r.read()
+
+def main():
+    manifest = ghget('tbx/materials_manifest.json') or {'t': [], 'b': []}
+    state = ghget('tbx/sync_state.json') or {'t_store': 111, 't_count': 0, 'b_store': 11, 'b_count': 0}
+    mt, mb = set(manifest.get('t', [])), set(manifest.get('b', []))
+    print('manifest: t=%d b=%d | state=%s' % (len(mt), len(mb), state), flush=True)
+
+    # 1) 当前全量条目（库=数据库）
+    items = []
+    off = 0
+    while True:
+        rows = jreq2('tb_themes?select=theme_id,name,auth,key64&order=theme_id.asc&limit=1000&offset=%d' % off)
+        for r in rows:
+            if r.get('key64'): items.append(('t', r['theme_id'], r.get('name') or '', r.get('auth') or '', r['key64']))
+        if len(rows) < 1000: break
+        off += 1000
+    off = 0
+    while True:
+        rows = jreq2('tb_bubbles?select=bubble_id,name,auth,key64&order=bubble_id.asc&limit=1000&offset=%d' % off)
+        for r in rows:
+            if r.get('key64'): items.append(('b', r['bubble_id'], r.get('name') or '', r.get('auth') or '', r['key64']))
+        if len(rows) < 1000: break
+        off += 1000
+    todo = [x for x in items if (x[1] not in mt if x[0] == 't' else x[1] not in mb)]
+    print('total items=%d | 新增待处理=%d' % (len(items), len(todo)), flush=True)
+    if not todo:
+        print('无新增，退出', flush=True); return
+
+    # 2) 包资产映射（一次性拉全量资产名）
+    amap = {}
+    for page in (1, 2, 3):
+        rl = jreq('%s/repos/%s/themebox-packs/releases?per_page=100&page=%d' % (API, OWNER, page), PAT)
+        if not rl: break
+        for rel in rl:
+            for a in rel.get('assets', []):
+                nm = a.get('name', '')
+                if nm.endswith('.zip'):
+                    i2 = nm[:-4]
+                    if i2 not in amap: amap[i2] = a['id']
+        if len(rl) < 100: break
+    print('asset map: %d' % len(amap), flush=True)
+
+    done_n = 0
+    repo = None; rid = None
+    for (kind, i, name, auth, k64) in todo[:LIMIT]:
+        try:
+            aid = amap.get(i)
+            if not aid: print('[skip] %s 无包资产' % i, flush=True); continue
+            zb = dl_asset(aid)
+            tmp = tempfile.mkdtemp(prefix='s_')
+            meta, stats = tbxlib.decrypt_theme_pkg_bytes(zb, bytes.fromhex(k64), tmp, verify_hmac=True)
+            zio = io.BytesIO()
+            with zipfile.ZipFile(zio, 'w', zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr('_info.txt', '名称: %s\n作者: %s\n类型: %s\nID: %s\n解密文件数: %d\nHMAC: 全部通过\n'
+                            % (name, auth, '气泡' if kind == 'b' else '主题', i, len(meta)))
+                folder = (name or i).strip().rstrip('.') or i
+                for m2 in meta:
+                    zf.write(m2['path'], arcname=folder + '/' + str(m2['name']).replace('..', '_'))
+            data = zio.getvalue()
+            # 目标店选择
+            cur_kind = repo[4] if repo else None
+            need_new = (repo is None) or (cur_kind != kind)
+            if kind == 't' and state['t_count'] >= 800:
+                need_new = True; state['t_store'] += 1; state['t_count'] = 0
+            if kind == 'b' and state['b_count'] >= 800:
+                need_new = True; state['b_store'] += 1; state['b_count'] = 0
+            if need_new:
+                repo, rid = ensure_store(kind, state['t_store'] if kind == 't' else state['b_store'])
+            zname = ('t_' if kind == 't' else 'b_') + i + '.zip'
+            code = upload(repo, rid, zname, data)
+            if code in (200, 201):
+                if kind == 't': state['t_count'] += 1; mt.add(i)
+                else: state['b_count'] += 1; mb.add(i)
+                done_n += 1
+                print('[%d] %s ok %.1fMB -> %s' % (done_n, i, len(data) / 1e6, repo), flush=True)
+            else:
+                print('[%d] %s upload code=%s' % (done_n, i, code), flush=True)
+            if done_n % 10 == 0:
+                manifest = {'t': sorted(mt), 'b': sorted(mb)}
+                ghput('tbx/materials_manifest.json', manifest, 'sync manifest +%d' % done_n)
+                ghput('tbx/sync_state.json', state, 'sync state')
+            time.sleep(1.0)
+        except Exception as e:
+            print('[err] %s %s' % (i, str(e)[:140]), flush=True)
+    manifest = {'t': sorted(mt), 'b': sorted(mb)}
+    ghput('tbx/materials_manifest.json', manifest, 'sync manifest final')
+    ghput('tbx/sync_state.json', state, 'sync state final')
+    print('SYNC DONE: +%d | manifest t=%d b=%d' % (done_n, len(mt), len(mb)), flush=True)
+    if len(todo) > LIMIT:
+        print('还有 %d 个待处理（下轮继续）' % (len(todo) - LIMIT), flush=True)
+
+if __name__ == '__main__':
+    main()
