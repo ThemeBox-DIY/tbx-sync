@@ -124,6 +124,12 @@ def main():
     libidx = ghget('tbx/materials_index.json') or {'t': {}, 'b': {}}
     state = ghget('tbx/sync_state.json') or {'t_store': 111, 't_count': 0, 'b_store': 11, 'b_count': 0}
     mt, mb = set(manifest.get('t', [])), set(manifest.get('b', []))
+    try:
+        _ex = set((ghget('tbx/exclude.json') or {}).get('ids', []))
+        mt |= _ex; mb |= _ex
+        print('exclude ids: %d' % len(_ex), flush=True)
+    except Exception:
+        pass
     print('manifest: t=%d b=%d | state=%s' % (len(mt), len(mb), state), flush=True)
 
     # 1) 当前全量条目（库=数据库）
