@@ -222,6 +222,19 @@ def main():
     except Exception as e:
         print('state start put fail:', str(e)[:80], flush=True)
     if not todo:
+        try:
+            _chg9 = 0
+            for x in items:
+                _cid = x[1]
+                if len(x) > 5 and x[5]:
+                    if _meta_fp.get(_cid) != x[5]:
+                        _meta_fp[_cid] = x[5]
+                        _chg9 += 1
+            if _chg9:
+                ghput('tbx/materials_meta.json', _meta_fp, 'sync meta(idle) +%d' % _chg9)
+                print('meta updated(idle): +%d (total %d)' % (_chg9, len(_meta_fp)), flush=True)
+        except Exception as _e9:
+            print('meta idle fail: %s' % str(_e9)[:90], flush=True)
         state['run']['finishedAt'] = int(time.time())
         try: ghput('tbx/sync_state.json', state, 'sync idle')
         except Exception: pass
