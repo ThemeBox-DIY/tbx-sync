@@ -136,20 +136,40 @@ def main():
     items = []
     off = 0
     while True:
-        rows = jreq2('tb_themes?select=theme_id,name,auth,key64&order=theme_id.asc&limit=1000&offset=%d' % off)
+        rows = jreq2('tb_themes?select=theme_id,name,auth,key64,updated_at&order=theme_id.asc&limit=1000&offset=%d' % off)
         for r in rows:
-            if r.get('key64'): items.append(('t', r['theme_id'], r.get('name') or '', r.get('auth') or '', r['key64']))
+            if r.get('key64'): items.append(('t', r['theme_id'], r.get('name') or '', r.get('auth') or '', r['key64'], r.get('updated_at')))
         if len(rows) < 1000: break
         off += 1000
     off = 0
     while True:
-        rows = jreq2('tb_bubbles?select=bubble_id,name,auth,key64&order=bubble_id.asc&limit=1000&offset=%d' % off)
+        rows = jreq2('tb_bubbles?select=bubble_id,name,auth,key64,updated_at&order=bubble_id.asc&limit=1000&offset=%d' % off)
         for r in rows:
-            if r.get('key64'): items.append(('b', r['bubble_id'], r.get('name') or '', r.get('auth') or '', r['key64']))
+            if r.get('key64'): items.append(('b', r['bubble_id'], r.get('name') or '', r.get('auth') or '', r['key64'], r.get('updated_at')))
         if len(rows) < 1000: break
         off += 1000
-    todo = [x for x in items if (x[1] not in mt if x[0] == 't' else x[1] not in mb)]
-    print('total items=%d | 新增待处理=%d' % (len(items), len(todo)), flush=True)
+    meta = {}
+    try:
+        _m0 = ghget('tbx/materials_meta.json') or {}
+        if isinstance(_m0, dict):
+            meta = _m0
+    except Exception:
+        meta = {}
+    todo = []
+    n_new = 0
+    n_upd = 0
+    for x in items:
+        _in = (x[1] in mt) if x[0] == 't' else (x[1] in mb)
+        if not _in:
+            todo.append((x[0], x[1], x[2], x[3], x[4], 'new'))
+            n_new += 1
+        else:
+            _cur = x[5] if len(x) > 5 else None
+            _m0 = meta.get(x[1])
+            if _m0 and _cur and str(_m0) != str(_cur):
+                todo.append((x[0], x[1], x[2], x[3], x[4], 'upd'))
+                n_upd += 1
+    print('total items=%d | 待处理: 新=%d 更=%d' % (len(items), n_new, n_upd), flush=True)
     state['run'] = {
         'state': 'running' if todo else 'idle',
         'startedAt': int(time.time()),
@@ -184,7 +204,8 @@ def main():
 
     done_n = 0
     repo = None; rid = None
-    for (kind, i, name, auth, k64) in todo[:LIMIT]:
+    _fail_ids = set()
+    for (kind, i, name, auth, k64, _mode) in todo[:LIMIT]:
         try:
             aid = amap.get(i)
             if not aid:
@@ -195,7 +216,17 @@ def main():
                 state['run'] = run
                 try: ghput('tbx/sync_state.json', state, 'sync state')
                 except Exception: pass
+                _fail_ids.add(i)
                 print('[skip] %s 无包资产' % i, flush=True); continue
+            if _mode == 'upd':
+                try:
+                    _old = (libidx.get('t' if kind == 't' else 'b') or {}).get(i) or []
+                    if len(_old) >= 2 and _old[0] and _old[1]:
+                        _dr = urllib.request.Request('%s/repos/%s/%s/releases/assets/%s' % (API, OWNER, _old[0], _old[1]), method='DELETE', headers={'Authorization': 'token ' + PAT, 'User-Agent': 'tb-sync', 'Accept': 'application/vnd.github+json'})
+                        urllib.request.urlopen(_dr, timeout=60)
+                        print('   old asset deleted for %s' % i, flush=True)
+                except Exception as _e:
+                    print('   old del skip: %s' % str(_e)[:80], flush=True)
             zb = dl_asset(aid)
             tmp = tempfile.mkdtemp(prefix='s_')
             meta, stats = tbxlib.decrypt_theme_pkg_bytes(zb, bytes.fromhex(k64), tmp, verify_hmac=True)
@@ -242,6 +273,7 @@ def main():
                 run = state.get('run') or {}
                 run['fail'] = int(run.get('fail', 0)) + 1
                 state['run'] = run
+                _fail_ids.add(i)
                 print('[%d] %s upload code=%s' % (done_n, i, code), flush=True)
             if done_n % 10 == 0:
                 manifest = {'t': sorted(mt), 'b': sorted(mb)}
@@ -256,6 +288,7 @@ def main():
                 state['run'] = run
                 ghput('tbx/sync_state.json', state, 'sync state')
             except Exception: pass
+            _fail_ids.add(i)
             print('[err] %s %s' % (i, str(e)[:140]), flush=True)
     try:
         run = state.get('run') or {}
@@ -264,6 +297,22 @@ def main():
         run['current'] = ''
         state['run'] = run
     except Exception: pass
+    try:
+        _pend2 = set(x[1] for x in todo[LIMIT:])
+        _chg = 0
+        for x in items:
+            _cid = x[1]
+            if len(x) > 5 and x[5]:
+                if _cid in _fail_ids or _cid in _pend2:
+                    continue
+                if meta.get(_cid) != x[5]:
+                    meta[_cid] = x[5]
+                    _chg += 1
+        if _chg:
+            ghput('tbx/materials_meta.json', meta, 'sync meta +%d' % _chg)
+            print('meta updated: +%d (total %d)' % (_chg, len(meta)), flush=True)
+    except Exception as _e:
+        print('meta save fail: %s' % str(_e)[:90], flush=True)
     manifest = {'t': sorted(mt), 'b': sorted(mb)}
     ghput('tbx/materials_manifest.json', manifest, 'sync manifest final')
     ghput('tbx/sync_state.json', state, 'sync state final')
