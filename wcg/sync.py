@@ -148,6 +148,44 @@ def main():
             if r.get('key64'): items.append(('b', r['bubble_id'], r.get('name') or '', r.get('auth') or '', r['key64'], r.get('updated_at')))
         if len(rows) < 1000: break
         off += 1000
+    # 1.5) catalog-fill: 批量源可能漏掉最新条目（目录为准补齐）
+    try:
+        _had = set(x[1] for x in items)
+        _miss = []
+        for _ep, _k in (('theme', 't'), ('bubble', 'b')):
+            try:
+                _rq = urllib.request.Request('https://t.themebox.ccwu.cc/tb-catalog-versions?kind=' + _ep + '&key=tbrelay-7f3a9c', headers={'User-Agent': 'tb-sync'})
+                _jd = json.loads(urllib.request.urlopen(_rq, timeout=60).read().decode())
+                for _row in (_jd.get('rows') or []):
+                    _i2 = _row.get('id')
+                    if _i2 and _i2 not in _had and _i2 not in mt and _i2 not in mb:
+                        _miss.append((_k, _i2))
+            except Exception:
+                pass
+        if _miss:
+            print('catalog-fill: %d missing from bulk source' % len(_miss), flush=True)
+            for _c in range(0, len(_miss), 100):
+                _chunk = _miss[_c:_c + 100]
+                _ids = [_x[1] for _x in _chunk]
+                _is_t = _chunk[0][0] == 't'
+                _tb = 'tb_themes' if _is_t else 'tb_bubbles'
+                _idc = 'theme_id' if _is_t else 'bubble_id'
+                _url = ('https://t.themebox.ccwu.cc/dbr/rest/v1/' + _tb + '?select=' + _idc + ',name,auth,key64,updated_at&or=(' + _idc + '.in.(' + ','.join(_ids) + '))')
+                try:
+                    _rq2 = urllib.request.Request(_url, headers={'User-Agent': 'tb-sync', 'apikey': 'dbr-7f3a9c-bridge-2026', 'Authorization': 'Bearer dbr-7f3a9c-bridge-2026'})
+                    _rows2 = json.loads(urllib.request.urlopen(_rq2, timeout=90).read().decode())
+                except Exception:
+                    _rows2 = []
+                _got = 0
+                for _r2 in _rows2:
+                    _i3 = _r2.get(_idc)
+                    if not _i3 or not _r2.get('key64'):
+                        continue
+                    _got += 1
+                    items.append((_chunk[0][0], _i3, _r2.get('name') or '', _r2.get('auth') or '', _r2['key64'], _r2.get('updated_at')))
+                print('catalog-fill chunk %d: got %d/%d' % (_c // 100, _got, len(_chunk)), flush=True)
+    except Exception as _e:
+        print('catalog-fill fail: %s' % str(_e)[:100], flush=True)
     meta = {}
     try:
         _m0 = ghget('tbx/materials_meta.json') or {}
