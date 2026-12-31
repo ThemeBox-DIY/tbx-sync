@@ -150,7 +150,22 @@ def main():
         off += 1000
     todo = [x for x in items if (x[1] not in mt if x[0] == 't' else x[1] not in mb)]
     print('total items=%d | 新增待处理=%d' % (len(items), len(todo)), flush=True)
+    state['run'] = {
+        'state': 'running' if todo else 'idle',
+        'startedAt': int(time.time()),
+        'todo': len(todo[:LIMIT]), 'done': 0, 'done_t': 0, 'done_b': 0,
+        'bytes': 0, 'fail': 0, 'current': '',
+        'recent': [],
+        'pending': [{'i': x[1], 'n': x[2], 'k': x[0]} for x in todo[:LIMIT]][:300],
+    }
+    try:
+        ghput('tbx/sync_state.json', state, 'sync run start')
+    except Exception as e:
+        print('state start put fail:', str(e)[:80], flush=True)
     if not todo:
+        state['run']['finishedAt'] = int(time.time())
+        try: ghput('tbx/sync_state.json', state, 'sync idle')
+        except Exception: pass
         print('无新增，退出', flush=True); return
 
     # 2) 包资产映射（一次性拉全量资产名）
@@ -172,7 +187,15 @@ def main():
     for (kind, i, name, auth, k64) in todo[:LIMIT]:
         try:
             aid = amap.get(i)
-            if not aid: print('[skip] %s 无包资产' % i, flush=True); continue
+            if not aid:
+                run = state.get('run') or {}
+                run['fail'] = int(run.get('fail', 0)) + 1
+                try: run['pending'] = [p for p in run.get('pending', []) if p.get('i') != i]
+                except Exception: pass
+                state['run'] = run
+                try: ghput('tbx/sync_state.json', state, 'sync state')
+                except Exception: pass
+                print('[skip] %s 无包资产' % i, flush=True); continue
             zb = dl_asset(aid)
             tmp = tempfile.mkdtemp(prefix='s_')
             meta, stats = tbxlib.decrypt_theme_pkg_bytes(zb, bytes.fromhex(k64), tmp, verify_hmac=True)
@@ -201,16 +224,46 @@ def main():
                 try: libidx.setdefault(kind, {})[i] = [repo, _aid, len(data), name]
                 except Exception: pass
                 done_n += 1
+                run = state.get('run') or {}
+                run['done'] = int(run.get('done', 0)) + 1
+                if kind == 't': run['done_t'] = int(run.get('done_t', 0)) + 1
+                else: run['done_b'] = int(run.get('done_b', 0)) + 1
+                run['bytes'] = int(run.get('bytes', 0)) + len(data)
+                run['current'] = ('主题-' if kind == 't' else '气泡-') + (name or i)
+                try:
+                    run.setdefault('recent', []).insert(0, {'i': i, 'n': name or i, 'k': kind, 'mb': round(len(data) / 1e6, 1), 'at': int(time.time())})
+                    del run['recent'][8:]
+                except Exception: pass
+                try: run['pending'] = [p for p in run.get('pending', []) if p.get('i') != i]
+                except Exception: pass
+                state['run'] = run
                 print('[%d] %s ok %.1fMB -> %s' % (done_n, i, len(data) / 1e6, repo), flush=True)
             else:
+                run = state.get('run') or {}
+                run['fail'] = int(run.get('fail', 0)) + 1
+                state['run'] = run
                 print('[%d] %s upload code=%s' % (done_n, i, code), flush=True)
             if done_n % 10 == 0:
                 manifest = {'t': sorted(mt), 'b': sorted(mb)}
                 ghput('tbx/materials_manifest.json', manifest, 'sync manifest +%d' % done_n)
-                ghput('tbx/sync_state.json', state, 'sync state')
+            try: ghput('tbx/sync_state.json', state, 'sync state')
+            except Exception: pass
             time.sleep(1.0)
         except Exception as e:
+            try:
+                run = state.get('run') or {}
+                run['fail'] = int(run.get('fail', 0)) + 1
+                state['run'] = run
+                ghput('tbx/sync_state.json', state, 'sync state')
+            except Exception: pass
             print('[err] %s %s' % (i, str(e)[:140]), flush=True)
+    try:
+        run = state.get('run') or {}
+        run['state'] = 'done'
+        run['finishedAt'] = int(time.time())
+        run['current'] = ''
+        state['run'] = run
+    except Exception: pass
     manifest = {'t': sorted(mt), 'b': sorted(mb)}
     ghput('tbx/materials_manifest.json', manifest, 'sync manifest final')
     ghput('tbx/sync_state.json', state, 'sync state final')
