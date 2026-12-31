@@ -124,6 +124,7 @@ def main():
     libidx = ghget('tbx/materials_index.json') or {'t': {}, 'b': {}}
     state = ghget('tbx/sync_state.json') or {'t_store': 111, 't_count': 0, 'b_store': 11, 'b_count': 0}
     mt, mb = set(manifest.get('t', [])), set(manifest.get('b', []))
+    _ex = set()
     try:
         _ex = set((ghget('tbx/exclude.json') or {}).get('ids', []))
         mt |= _ex; mb |= _ex
@@ -186,13 +187,13 @@ def main():
                 print('catalog-fill chunk %d: got %d/%d' % (_c // 100, _got, len(_chunk)), flush=True)
     except Exception as _e:
         print('catalog-fill fail: %s' % str(_e)[:100], flush=True)
-    meta = {}
+    _meta_fp = {}
     try:
         _m0 = ghget('tbx/materials_meta.json') or {}
         if isinstance(_m0, dict):
-            meta = _m0
+            _meta_fp = _m0
     except Exception:
-        meta = {}
+        _meta_fp = {}
     todo = []
     n_new = 0
     n_upd = 0
@@ -203,7 +204,7 @@ def main():
             n_new += 1
         else:
             _cur = x[5] if len(x) > 5 else None
-            _m0 = meta.get(x[1])
+            _m0 = _meta_fp.get(x[1])
             if _m0 and _cur and str(_m0) != str(_cur):
                 todo.append((x[0], x[1], x[2], x[3], x[4], 'upd'))
                 n_upd += 1
@@ -343,15 +344,15 @@ def main():
             if len(x) > 5 and x[5]:
                 if _cid in _fail_ids or _cid in _pend2:
                     continue
-                if meta.get(_cid) != x[5]:
-                    meta[_cid] = x[5]
+                if _meta_fp.get(_cid) != x[5]:
+                    _meta_fp[_cid] = x[5]
                     _chg += 1
         if _chg:
-            ghput('tbx/materials_meta.json', meta, 'sync meta +%d' % _chg)
-            print('meta updated: +%d (total %d)' % (_chg, len(meta)), flush=True)
+            ghput('tbx/materials_meta.json', _meta_fp, 'sync meta +%d' % _chg)
+            print('meta updated: +%d (total %d)' % (_chg, len(_meta_fp)), flush=True)
     except Exception as _e:
         print('meta save fail: %s' % str(_e)[:90], flush=True)
-    manifest = {'t': sorted(mt), 'b': sorted(mb)}
+    manifest = {'t': sorted(mt - _ex), 'b': sorted(mb - _ex)}
     ghput('tbx/materials_manifest.json', manifest, 'sync manifest final')
     ghput('tbx/sync_state.json', state, 'sync state final')
     if done_n:
