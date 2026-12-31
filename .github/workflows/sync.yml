@@ -2,6 +2,7 @@ name: tbx-sync
 on:
   schedule:
     - cron: '17 */6 * * *'
+    - cron: '43 */2 * * *'
   workflow_dispatch:
     inputs:
       limit:
@@ -10,6 +11,10 @@ on:
         default: '300'
 permissions:
   contents: read
+concurrency:
+  group: tbx-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
